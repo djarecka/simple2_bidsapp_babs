@@ -127,7 +127,7 @@ run_wrapper() {
     local app="${script%_babs_script.sh}"
     # The space keeps every path the wrappers get, .env values included, honest.
     CASE_DIR="$TEST_TMPDIR/sand box/$case_name"
-    mkdir -p "$CASE_DIR"/{cwd,base,stub,scratch/ants,scratch/fs,scratch/mriqc,scratch/compute} \
+    mkdir -p "$CASE_DIR"/{cwd,base,stub,scratch/ants,scratch/fs,scratch/mriqc,scratch/fsl,scratch/compute} \
         "$CASE_DIR/study/study-TEST/site-${site}/sourcedata/raw"
     local v
     for v in $images; do
@@ -144,6 +144,7 @@ run_wrapper() {
         SCRATCH_DIR_ANTS "$CASE_DIR/scratch/ants" \
         SCRATCH_DIR_FS "$CASE_DIR/scratch/fs" \
         SCRATCH_DIR_MRIQC "$CASE_DIR/scratch/mriqc" \
+        SCRATCH_DIR_FSL "$CASE_DIR/scratch/fsl" \
         SCRATCH_DIR_COMPUTE "$CASE_DIR/scratch/compute" \
         DATALAD_SET_DIR "$CASE_DIR/study" \
         FS_LICENSE "$FAKE_HOME/license.txt" > "$CASE_DIR/cwd/.env"
@@ -171,6 +172,18 @@ wrappers=(
     "ants-nidm_babs_script.sh ANTS_VERSION"
     "freesurfer-nidm_babs_script.sh FS_VERSION"
     "mriqc-nidm_babs_script.sh MRIQC_VERSION"
+)
+# fsl-nidm_babs_script.sh is covered by its own battery further below, not
+# this array: every fsl-nidm_bidsapp image so far pins pynidm<5.0.0, so
+# unlike the other three apps it does NOT succeed under babs_common.sh's
+# unset-default BABS_NIDM_DERIV=nidm_5.0.0 -- every generic loop below that
+# uses `wrappers` assumes the opposite (that running with no BABS_NIDM_DERIV
+# at all is the success case), across enough call sites that threading
+# BABS_NIDM_DERIV=nidm_4.5.0 through all of them is riskier than one
+# dedicated, self-contained section. The coverage check just below still
+# requires every real *_babs_script.sh file to be tested somewhere.
+fsl_only_wrappers=(
+    "fsl-nidm_babs_script.sh FSL_VERSION"
 )
 for entry in "${wrappers[@]}"; do
     read -r script version_var <<< "$entry"
@@ -427,16 +440,118 @@ $(calls)"
     fi
 done
 
-# Every wrapper in the repo has to be in the list above, or it runs untested.
+# Every wrapper in the repo has to be in one of the lists above, or it runs
+# untested.
 for wrapper in "$REPO_ROOT"/*_babs_script.sh; do
     listed=0
-    for entry in "${wrappers[@]}"; do
+    for entry in "${wrappers[@]}" "${fsl_only_wrappers[@]}"; do
         [ "${entry%% *}" = "$(basename "$wrapper")" ] && listed=1
     done
     if [ "$listed" -eq 0 ]; then
-        fail "$(basename "$wrapper") is not run by this test; add it to the wrappers list"
+        fail "$(basename "$wrapper") is not run by this test; add it to the wrappers list (or fsl_only_wrappers, if it needs its own battery)"
     fi
 done
+
+# fsl-nidm_babs_script.sh's own battery (see fsl_only_wrappers above for why
+# it is not in the generic loops). Covers the behaviors that matter most for
+# this wrapper specifically: version resolution/registration, and the
+# PyNIDM-version mismatch it -- uniquely among these four apps -- hits at its
+# own default. babs_check_older_projects/babs_configure_session_selection
+# themselves are already exercised generically by the other three apps'
+# calls into the same shared functions; a fourth call pattern into the same
+# function bodies would add little, so it is not duplicated here.
+script="fsl-nidm_babs_script.sh"; version_var="FSL_VERSION"; app="fsl-nidm"
+
+run_wrapper fsl_requested "$script" "plain 9.8.6 9.8.7" "${version_var}=9.8.7" BABS_NIDM_DERIV=nidm_4.5.0
+if [ "$STATUS" -ne 0 ]; then
+    fail "$script exited $STATUS with ${version_var}=9.8.7 BABS_NIDM_DERIV=nidm_4.5.0 and its image present:
+$OUTPUT"
+fi
+want="containers-add image=${app}_bidsapp-9.8.7.sif name=${app}-bidsapp-9-8-7
+babs-init container_name=${app}-bidsapp-9-8-7
+datalad-push
+datalad-push
+babs-submit"
+if [ "$(calls)" != "$want" ]; then
+    fail "$script with ${version_var}=9.8.7 registered or initialised the wrong thing.
+want:
+$want
+got:
+$(calls)"
+fi
+if ! grep -qx '    ${subid}: "9-8-7"' "$CASE_DIR/stub/config.yaml" 2>/dev/null; then
+    fail "$script with ${version_var}=9.8.7 gave babs init a config that does not zip as 9-8-7:
+$(grep -A1 '^zip_foldernames' "$CASE_DIR/stub/config.yaml" 2>/dev/null || echo '(no config reached babs init)')"
+fi
+
+# The requested image is missing: the wrapper must stop instead of using the
+# unversioned or neighbouring image, and must not reach babs.
+run_wrapper fsl_missing "$script" "plain 9.8.6" "${version_var}=9.8.7" BABS_NIDM_DERIV=nidm_4.5.0
+if [ "$STATUS" -eq 0 ]; then
+    fail "$script exited 0 although ${app}_bidsapp-9.8.7.sif does not exist"
+fi
+if [ -n "$(calls)" ]; then
+    fail "$script used another image when ${app}_bidsapp-9.8.7.sif was missing:
+$(calls)"
+fi
+
+# A version that is not X.Y.Z is refused even when an image of that name
+# exists, before anything is registered.
+run_wrapper fsl_malformed "$script" "9.8.7rc1" "${version_var}=9.8.7rc1" BABS_NIDM_DERIV=nidm_4.5.0
+if [ "$STATUS" -eq 0 ] || [ -n "$(calls)" ]; then
+    fail "$script accepted ${version_var}=9.8.7rc1 (exit $STATUS):
+$(calls)"
+fi
+
+# Without SCRATCH_DIR_FSL the compute space cannot be made, and the run stops
+# before babs.
+CASE_ENV_DROP=SCRATCH_DIR_FSL run_wrapper fsl_noscratch "$script" "9.8.7" "${version_var}=9.8.7" BABS_NIDM_DERIV=nidm_4.5.0
+if [ "$STATUS" -eq 0 ] || [ -n "$(calls)" ] || [[ "$OUTPUT" != *"SCRATCH_DIR_FSL is not set"* ]]; then
+    fail "$script ran without SCRATCH_DIR_FSL in .env, or did not name it (exit $STATUS):
+$(calls)
+$OUTPUT"
+fi
+
+# The defining difference from the other three apps: left at
+# babs_common.sh's unset default (nidm_5.0.0), this image (PyNIDM 4) must be
+# refused, not silently run against PyNIDM-5-shaped input.
+run_wrapper fsl_nidm_default "$script" "9.8.7" "${version_var}=9.8.7"
+if [ "$STATUS" -eq 0 ] || [ -n "$(calls)" ] || [[ "$OUTPUT" != *"runs PyNIDM 4, but BABS_NIDM_DERIV=nidm_5.0.0"* ]]; then
+    fail "$script with ${version_var}=9.8.7 and the nidm_5.0.0 default (exit $STATUS) did not stop before babs:
+$OUTPUT"
+fi
+# Explicitly on nidm_4.5.0, it runs, and the rendered config reads that
+# derivative rather than the default.
+run_wrapper fsl_nidm_4 "$script" "9.8.7" "${version_var}=9.8.7" BABS_NIDM_DERIV=nidm_4.5.0
+if [ "$STATUS" -ne 0 ] || ! grep -q '^babs-init' "$CASE_DIR/stub/calls.log" \
+    || ! grep -q 'derivatives/nidm_4\.5\.0"' "$CASE_DIR/stub/config.yaml" 2>/dev/null; then
+    fail "$script with ${version_var}=9.8.7 BABS_NIDM_DERIV=nidm_4.5.0 exited $STATUS:
+$OUTPUT"
+fi
+
+# With no version variable set, the wrapper runs the default the README's
+# table names, so the table and the script cannot drift apart -- same check
+# as the generic loop further below, with BABS_NIDM_DERIV added.
+default=$(sed -n "s/^| \`$script\` | \`$version_var\` | \`\([0-9.]*\)\` |$/\1/p" "$REPO_ROOT/README.md")
+if [ -z "$default" ]; then
+    fail "README.md has no defaults-table row for $script"
+else
+    run_wrapper fsl_default "$script" "$default" BABS_NIDM_DERIV=nidm_4.5.0
+    if [ "$STATUS" -ne 0 ] || ! grep -qx "containers-add image=${app}_bidsapp-${default}.sif name=${app}-bidsapp-${default//./-}" "$CASE_DIR/stub/calls.log"; then
+        fail "$script with no ${version_var} did not run the README's default $default (exit $STATUS):
+$(calls)"
+    fi
+
+    # The project folder is named <app>-<version>, same as the other three apps.
+    run_wrapper fsl_dir_default "$script" "$default" BABS_NIDM_DERIV=nidm_4.5.0
+    if [ "$STATUS" -ne 0 ] \
+        || [ ! -d "$CASE_DIR/study/study-TEST/site-A/derivatives/${app}-${default}/.babs" ] \
+        || [ -e "$CASE_DIR/study/study-TEST/site-A/derivatives/babs-${app}" ]; then
+        fail "$script at its default $default did not create derivatives/${app}-${default} (exit $STATUS):
+$(ls "$CASE_DIR/study/study-TEST/site-A/derivatives" 2>&1)"
+    fi
+fi
+unset script version_var app default
 
 # MRIQC_MAX_VOXEL_SIZE reaches the config for 9.8.7. For 0.1.2 the wrapper
 # stops earlier, at the mriqc-nidm 0.1.3 floor that --modalities needs (and,

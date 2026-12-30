@@ -1,0 +1,106 @@
+# This is a config yaml file for the FSL BIDS App
+# BABS project layout (requires a BABS revision containing PennLINC/babs#369)
+analysis_path: "."
+input_ria_path: ".babs/input_ria"
+output_ria_path: ".babs/output_ria"
+
+# Input datasets configuration
+input_datasets:
+    BIDS:
+        required_files:
+            - "anat/*_T1w.nii*"
+        is_zipped: false
+        origin_url: "${BIDS_ORIGIN}"
+        path_in_babs: sourcedata/raw
+    NIDM:
+        required_files:
+            - "nidm.ttl"
+        is_zipped: false
+        origin_url: "${NIDM_ORIGIN}"
+        path_in_babs: sourcedata/NIDM
+# Arguments passed to the application inside the container
+bids_app_args:
+    $SUBJECT_SELECTION_FLAG: "--participant-label"
+    --processing_level: "${PROCESSING_LEVEL}"
+    --skip-bids-validation: ""
+    # NIDM is generated automatically if the NIDM/ directory exists; no flag needed.
+    #
+    # --max-voxel-size is left unset here deliberately: the app's own default
+    # (2mm, see ReproNim/simple2_bidsapp_babs#46) already matches what
+    # ants-nidm_bidsapp/freesurfer-nidm_bidsapp use. If a site ever needs a
+    # different limit the way MRIQC_MAX_VOXEL_SIZE does, generalize
+    # babs_configure_max_voxel_size() in babs_common.sh (it is already
+    # mechanically generic -- only its variable name and version-floor message
+    # are MRIQC-specific) rather than duplicating it here.
+singularity_args:
+    - --no-home
+    - --writable-tmpfs
+# Output foldername(s) to be zipped. ${subid} is NOT substituted by
+# babs_prepare_yaml_config (only vars passed to it are); it survives into the
+# rendered participant_job.sh where bash defines ${subid} at runtime, so each
+# job zips its own subject folder. The version IS substituted (ZIP_VERSION,
+# which the wrapper derives from its version variable), so the zip name
+# always matches the image that ran.
+zip_foldernames:
+    ${subid}: "${ZIP_VERSION}"
+# How much cluster resources it needs:
+cluster_resources:
+    interpreting_shell: "/bin/bash"
+    # mit_preemptable: 591 nodes and a 2-day ceiling, versus mit_normal's 50
+    # nodes and 12h. The throughput difference is the reason to be here.
+    #
+    # --no-requeue is MANDATORY on this partition, not optional tuning.
+    # mit_preemptable has PreemptMode=REQUEUE and GraceTime=0. A requeued job
+    # keeps its SLURM job id, so participant_job.sh recomputes the SAME
+    # BRANCH="job-${SLURM_ARRAY_JOB_ID}-${SLURM_ARRAY_TASK_ID}-${subid}" and then
+    # hits its bare `mkdir "${BRANCH}"` (no -p) against the directory the
+    # killed attempt left behind -- a guaranteed failure. With --no-requeue,
+    # SLURM cancels instead of requeueing, so preemption becomes a clean job
+    # failure that `babs submit` retries under a new array job id instead.
+    #
+    # FSL (BET/FAST/FIRST) does not use a GPU; excluded here for the same
+    # reason the sibling apps are -- GPU nodes queue slower and are not needed.
+    #
+    # Sizing carried over from the pre-this-repo FSL wrapper
+    # (simple2_bidsapp_babs, uncommitted fsl_babs_config_subject_template_updates.yaml),
+    # which drove two real runs (site-Caltech, site-KKI, container fsl-0-0-23/24).
+    # NOT yet re-measured against this repo's own container/config -- replace
+    # with real sacct numbers (elapsed, MaxRSS) after the first run through
+    # this config, the way the freesurfer/ants/mriqc configs cite theirs.
+    customized_text: |
+        #SBATCH --partition=mit_preemptable
+        #SBATCH --no-requeue
+        #SBATCH --exclude=node[1463,1632-1634,1702-1705,1708-1709,1802-1805,1917-1918,1927-1928,2000-2005,2100-2104,2119,2300-2304,2319,2414-2418,2433-2436,2500-2501,2640-2644,2702-2703,2802-2804,2809-2810,2900-2906,3000-3009,3100-3102,3200-3209,3300-3302,3400,3402-3409,3500-3512,3600,3614-3615,3619-3620,3800-3802,3804-3811,3900-3911,4000-4002,4004,4007-4010,4102-4109,4200-4213,4300-4309,4400-4404,4417,4500-4508,4600-4603,4800-4803,4900-4901,5000-5005,5100-5106,5200-5204,5603],node3401-c1,node4100-c1,node5500-c1,node5501-c1,node5502-c1,node5600-c1,node5601-c1,node5602-c1,node5700-c1,node5701-c1,node5702-c1,node5800-c1,node5801-c1,node5802-c1,node5900-c1
+        #SBATCH --cpus-per-task=8
+        #SBATCH --mem=16G
+        #SBATCH --time=1:30:00
+        #SBATCH --job-name=fsl-nidm_bidsapp_${RUN_DATE}
+# Necessary commands to be run first. This runs on the COMPUTE side
+# (participant_job.sh), which only needs datalad/git-annex/apptainer -- not the
+# babs CLI itself, so the plain `babs` env is fine here. The login-side env used
+# for `babs init`/`babs submit` is set by babs_common.sh (BABS_ENV, default `babs`).
+script_preamble: |
+    source ~/.bashrc
+    micromamba activate babs
+    module load apptainer
+# Where to run the jobs:
+job_compute_space: "${COMPUTE_SPACE}"
+required_files:
+    "$INPUT_DATASET_#1":
+        - "anat/*_T1w.nii*"
+# Messages the app writes when a job fails, for reading a failed job's logs.
+# The BABS version these scripts pin (ea5d6f0) does not read this block, and
+# babs status judges a job by its scheduler state and whether results were
+# saved. The apps log to stderr, which BABS writes to logs/<job>.e<id>,
+# separate from stdout (.o<id>).
+alert_log_messages:
+    stdout:
+        - "ERROR:"
+        - "Cannot allocate memory"
+        - "Numerical result out of range"
+        - "no T1w found"
+        - "no T1w within max_voxel_size"
+    stderr:
+        - "fslsegstats2nidm failed"
+        # NIDM input is an annexed file that was never `datalad get`-ed.
+        - "no content behind it"

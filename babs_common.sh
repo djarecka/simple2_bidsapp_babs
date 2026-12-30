@@ -108,6 +108,7 @@ babs_setup_logging() {
             ants-nidm) scratch_var=SCRATCH_DIR_ANTS ;;
             freesurfer-nidm) scratch_var=SCRATCH_DIR_FS ;;
             mriqc-nidm) scratch_var=SCRATCH_DIR_MRIQC ;;
+            fsl-nidm) scratch_var=SCRATCH_DIR_FSL ;;
             *) scratch_var="the SCRATCH_DIR_* variable for ${app_name}" ;;
         esac
         echo "ERROR: no scratch dir for ${app_name}: ${scratch_var} is not set. Set it in .env in the directory the wrapper is started from (the repo root)." >&2
